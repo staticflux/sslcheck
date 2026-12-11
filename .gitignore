@@ -1,0 +1,5 @@
+# Local design notes and implementation plans
+docs/
+
+# Scratch space used by Claude while running plans
+.superpowers/
