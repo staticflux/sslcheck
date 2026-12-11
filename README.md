@@ -36,6 +36,7 @@ No `timeout`, `sed`, `awk` or `grep` is needed.
 
 ```
 sslcheck [options] TARGET...
+COMMAND | sslcheck [options]
 ```
 
 A TARGET is any of:
@@ -46,6 +47,13 @@ A TARGET is any of:
 | host, host:port | `example.com`, `example.com:8443` |
 | IPv6 | `[2001:db8::1]:443` |
 | certificate file | `server.pem`, `bundle.crt`, `cert.der`, `chain.p7b` |
+| stdin | `-`, or nothing at all when data is piped in |
+
+With no TARGET, `sslcheck` reads certificate data from stdin. It accepts the
+same formats as files, and PEM may be surrounded by other text, as in
+`openssl s_client` output. If stdin is empty, or is a terminal, it prints the
+usage message instead. Name `-` explicitly to mix stdin with other targets, or
+to paste a certificate at the terminal and end it with Ctrl-D.
 
 | Option | Meaning |
 |--------|---------|
@@ -72,6 +80,9 @@ sslcheck -C 203.0.113.10 www.example.com               # test one origin server
 sslcheck -A internal-ca.pem intranet.corp:8443         # private CA
 sslcheck smtp://mx.example.com                         # mail server via STARTTLS
 sslcheck --pem example.com > example.pem               # save the certificate
+pbpaste | sslcheck                                     # certificate on the clipboard
+sslcheck --chain < bundle.p7b                          # piped file
+kubectl get secret tls -o jsonpath='{.data.tls\.crt}' | openssl base64 -d -A | sslcheck
 sslcheck -w 21 site1.com site2.com /etc/ssl/app.pem || echo "attention needed"
 ```
 
@@ -110,5 +121,9 @@ Notes for maintainers:
 - **Hostname checks:** when openssl's `s_client` lacks `-verify_hostname`
   (LibreSSL), `host_matches_sans` checks the name against the leaf's SANs
   instead.
+- **Input buffering:** file and stdin input is held base64-encoded
+  (`openssl base64`), because bash variables cannot hold the NUL bytes in DER
+  and stdin can be read only once. `load_certs` decodes it again for each
+  format it tries.
 - **Timeouts:** `run_with_timeout` is a bash watchdog, because `timeout(1)` is
   not on stock macOS.

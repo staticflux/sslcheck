@@ -5,6 +5,7 @@
 # Needs only openssl (to build fixtures and run a local TLS server).
 
 set -u
+exec </dev/null   # sslcheck reads stdin when given no targets
 
 TESTS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SSLCHECK="$TESTS_DIR/../sslcheck"
@@ -138,6 +139,7 @@ t "parse: unknown scheme rejected"    ; assert_eq "$(pt 'gopher://example.com')"
 t "parse: non-numeric port rejected"  ; assert_eq "$(pt 'example.com:abc')" "error"
 t "parse: port out of range rejected" ; assert_eq "$(pt 'example.com:70000')" "error"
 t "parse: empty target rejected"      ; assert_eq "$(pt '')" "error"
+t "parse: - is stdin"               ; assert_eq "$(pt -)" "stdin|||"
 t "parse: existing file"              ; assert_eq "$(pt "$F/leaf.pem")" "file|||"
 t "parse: missing ./path is an error" ; assert_eq "$(pt './no/such/cert.pem')" "error"
 
@@ -153,6 +155,16 @@ t "hostname: IP matches IP entry"         ; assert_eq "$(hm 127.0.0.1)" match
 t "hostname: unrelated name"              ; assert_eq "$(hm other.example)" no
 t "hostname: suffix trick rejected"       ; assert_eq "$(hm evil-localhost)" no
 t "hostname: IP vs DNS entry not mixed"   ; assert_eq "$(SANS='DNS:10.0.0.1'; hm 10.0.0.1)" no
+
+# A stand-in openssl that reports what kind of stdin it was given. Input is
+# over 64 KB because bash 5 backs larger here-strings with a temp file.
+printf '%s\n' '#!/bin/sh' \
+    'if [ -p /dev/stdin ]; then echo pipe; elif [ -f /dev/stdin ]; then echo file; else echo other; fi' \
+    'cat >/dev/null' >"$WORK/stdin-kind"
+chmod +x "$WORK/stdin-kind"
+BIG=$(printf '%070000d' 0)
+t "decode: input reaches openssl through a pipe, not a temp file"
+assert_eq "$(OPENSSL="$WORK/stdin-kind" decode "$BIG")" pipe
 
 t "epoch: Y2K"              ; assert_eq "$(openssl_date_to_epoch 'Jan  1 00:00:00 2000 GMT')" 946684800
 t "epoch: leap day"           ; assert_eq "$(openssl_date_to_epoch 'Feb 29 12:34:56 2024 GMT')" 1709210096
@@ -206,6 +218,12 @@ sslcheck "$F/leaf.der"
 assert_rc 0
 assert_contains "CN=localhost"
 
+t "file: PEM without trailing newline"
+printf '%s' "$(<"$F/leaf.pem")" > "$F/nonl.pem"
+sslcheck "$F/nonl.pem"
+assert_rc 0
+assert_contains "CN=localhost"
+
 t "file: bundle shows only first cert by default"
 sslcheck "$F/chain.pem"
 assert_rc 0
@@ -242,6 +260,121 @@ t "file: several targets in one run, worst status wins"
 sslcheck "$F/leaf.pem" "$F/expired.pem"
 assert_rc 1
 assert_eq "$(count_of 'Subject:')" 2
+
+# ============================================================ stdin
+
+while IFS= read -r line; do printf '%s\r\n' "$line"; done <"$F/leaf.pem" >"$F/crlf.pem"
+{
+    echo "CONNECTED(00000003)"
+    echo "depth=0 O = sslcheck tests, CN = localhost"
+    echo "---"
+    echo "Certificate chain"
+    printf '%s\n' "$(<"$F/leaf.pem")"
+    echo "---"
+    echo "Verify return code: 0 (ok)"
+} >"$F/noisy.txt"
+openssl rand 512 >"$F/random.bin"
+
+t "stdin: PEM"
+sslcheck <"$F/leaf.pem"
+assert_rc 0
+assert_contains "(stdin)"
+assert_contains "CN=localhost"
+
+t "stdin: DER"
+sslcheck <"$F/leaf.der"
+assert_rc 0
+assert_contains "CN=localhost"
+
+t "stdin: bundle with --chain"
+sslcheck --chain <"$F/chain.pem"
+assert_rc 0
+assert_eq "$(count_of 'Subject:')" 2
+
+t "stdin: PKCS#7"
+sslcheck --chain <"$F/chain.p7b"
+assert_rc 0
+assert_eq "$(count_of 'Subject:')" 2
+
+t "stdin: PEM inside other text (s_client output)"
+sslcheck <"$F/noisy.txt"
+assert_rc 0
+assert_contains "CN=localhost"
+
+t "stdin: CRLF line endings"
+sslcheck <"$F/crlf.pem"
+assert_rc 0
+assert_contains "CN=localhost"
+
+t "stdin: no trailing newline"
+sslcheck <"$F/nonl.pem"
+assert_rc 0
+assert_contains "CN=localhost"
+
+t "stdin: --pem from DER"
+sslcheck --pem <"$F/leaf.der"
+assert_rc 0
+assert_contains "-----BEGIN CERTIFICATE-----"
+
+t "stdin: text garbage -> exit 2"
+sslcheck <"$F/garbage.txt"
+assert_rc 2
+assert_contains "no certificate found"
+
+t "stdin: binary garbage -> exit 2, no bash warnings"
+sslcheck <"$F/random.bin"
+assert_rc 2
+assert_contains "no certificate found"
+assert_not_contains "null byte"
+
+t "stdin: empty and no targets -> usage"
+sslcheck </dev/null
+assert_rc 2
+assert_contains "Usage:"
+
+t "stdin: ignored when targets are given"
+sslcheck "$F/leaf.pem" <"$F/expired.pem"
+assert_rc 0
+assert_eq "$(count_of 'Subject:')" 1
+
+t "stdin: - mixed with a file"
+sslcheck - "$F/expired.pem" <"$F/leaf.pem"
+assert_rc 1
+assert_eq "$(count_of 'Subject:')" 2
+
+t "stdin: trailing whitespace on PEM lines (copied from a terminal)"
+while IFS= read -r line; do printf '%s  \t\n' "$line"; done <"$F/leaf.pem" >"$F/trailing.pem"
+sslcheck <"$F/trailing.pem"
+assert_rc 0
+assert_contains "CN=localhost"
+
+# A closed stdin (sslcheck <&-, or a daemon that closed fd 0) must not hang.
+# sslcheck_closed_stdin ARGS... runs it with fd 0 closed under a 10 s
+# watchdog (run_with_timeout, from the sourced script). The close happens
+# inside bash -c, because an async command's stdin would otherwise become
+# /dev/null. Output goes through a file, not a pipe, so a stuck child that
+# outlives the watchdog cannot hang the suite.
+sslcheck_closed_stdin() {
+    run_with_timeout 10 "$BASH" -c 'exec <&-; exec "$@"' sh "$BASH" "$SSLCHECK" "$@" \
+        >"$WORK/closed.out" 2>&1
+    RC=$?
+    OUT=$(<"$WORK/closed.out")
+}
+
+t "stdin: closed and no targets -> usage, no hang"
+sslcheck_closed_stdin
+assert_rc 2
+assert_contains "Usage:"
+
+t "stdin: closed with explicit - -> exit 2, no hang"
+sslcheck_closed_stdin -
+assert_rc 2
+assert_contains "stdin is closed"
+
+t "stdin: - given twice -> exit 2"
+sslcheck - - <"$F/leaf.pem"
+assert_rc 2
+assert_contains "only be read once"
 
 # ============================================================ network
 # A real openssl s_server on 127.0.0.1 stands in for a remote host.

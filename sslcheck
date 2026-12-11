@@ -24,12 +24,17 @@ NAMEOPT="utf8,sep_comma_plus_space,dn_rev,sname,esc_2253,esc_ctrl"
 usage() {
     cat <<'EOF'
 Usage: sslcheck [options] TARGET...
+       COMMAND | sslcheck [options]
 
 Show certificate details for each TARGET, which may be:
   https://host[:port][/path]   a URL (smtp://, imaps://, ldaps://, ... also work)
   host[:port]                  a server; port defaults to 443
   [ipv6]:port                  an IPv6 server
   path/to/cert                 a certificate file: PEM (one or many), DER or PKCS#7
+  -                            certificate data on stdin, in any of the file formats
+
+With no TARGET, certificate data piped to stdin is read, so
+"pbpaste | sslcheck" and "sslcheck < cert.der" work.
 
 Options:
   -c, --chain             show every certificate in the chain or file, not just the first
@@ -105,13 +110,18 @@ scheme_defaults() {
 }
 
 # parse_target TARGET
-# Sets T_KIND (file|net), T_FILE, T_HOST, T_PORT, T_STARTTLS. Fails with a
+# Sets T_KIND (file|net|stdin), T_FILE, T_HOST, T_PORT, T_STARTTLS. Fails with a
 # message on stderr if TARGET is not usable.
 parse_target() {
     local t=$1 authority port re_port='^[0-9]+$'
     T_KIND="" T_FILE="" T_HOST="" T_PORT="" T_STARTTLS=""
 
     if [ -z "$t" ]; then err "empty target"; return 1; fi
+
+    if [ "$t" = - ]; then
+        T_KIND=stdin
+        return 0
+    fi
 
     if [ -f "$t" ]; then
         T_KIND=file T_FILE=$t
@@ -207,7 +217,7 @@ split_pems() {
     local line cur="" inside=0
     CERTS=()
     while IFS= read -r line || [ -n "$line" ]; do
-        line=${line%$'\r'}
+        line=${line%"${line##*[![:space:]]}"}   # trailing spaces, tabs, CR
         case $line in
             "-----BEGIN CERTIFICATE-----")
                 inside=1 cur=$line ;;
@@ -349,26 +359,40 @@ show_certs() {
 
 # ------------------------------------------------------------------ files
 
-# load_file FILE -> fills CERTS[] from PEM, DER or PKCS#7 (PEM or DER)
-load_file() {
-    local f=$1 out
-    if [ ! -r "$f" ]; then err "$f: cannot read file"; return 1; fi
+# Input is held base64-encoded (via openssl base64) because bash variables
+# cannot hold the NUL bytes in DER, and stdin can only be read once. Each
+# format attempt decodes it again.
 
-    split_pems <"$f"
-    [ ${#CERTS[@]} -gt 0 ] && return 0
+# decode B64 -> writes the original bytes to stdout
+# A pipe, not a here-string: bash backs here-strings with a temp file (always
+# in 3.2), which would put the input, maybe including a private key, on disk.
+decode() { printf '%s\n' "$1" | "$OPENSSL" base64 -d; }
 
-    if out=$("$OPENSSL" x509 -inform DER -in "$f" 2>/dev/null) ||
-        out=$("$OPENSSL" pkcs7 -print_certs -in "$f" 2>/dev/null) ||
-        out=$("$OPENSSL" pkcs7 -print_certs -inform DER -in "$f" 2>/dev/null); then
-        split_pems <<<"$out"
+# stdin_open -> false if fd 0 is closed. Reading a closed stdin would make
+# openssl read from its own output pipe and hang.
+stdin_open() { { true 3<&0; } 2>/dev/null; }
+
+# load_certs LABEL B64 -> fills CERTS[] from PEM (one or many, even inside
+# other text), DER, or PKCS#7 in PEM or DER form
+load_certs() {
+    local label=$1 b64=$2 out
+    if [ -n "$b64" ]; then
+        split_pems < <(decode "$b64")
         [ ${#CERTS[@]} -gt 0 ] && return 0
+
+        if out=$(decode "$b64" | "$OPENSSL" x509 -inform DER 2>/dev/null) ||
+            out=$(decode "$b64" | "$OPENSSL" pkcs7 -print_certs 2>/dev/null) ||
+            out=$(decode "$b64" | "$OPENSSL" pkcs7 -print_certs -inform DER 2>/dev/null); then
+            split_pems <<<"$out"
+            [ ${#CERTS[@]} -gt 0 ] && return 0
+        fi
     fi
-    err "$f: no certificate found (expected PEM, DER or PKCS#7)"
+    err "$label: no certificate found (expected PEM, DER or PKCS#7)"
     return 1
 }
 
-check_file() {
-    load_file "$1" || return $EX_ERROR
+# show_input LABEL -> header for a file or stdin, then its certificates
+show_input() {
     if [ "$MODE" = summary ]; then
         local s=""
         [ ${#CERTS[@]} -gt 1 ] && s="s"
@@ -376,6 +400,30 @@ check_file() {
         field "Contains" "${#CERTS[@]} certificate$s"
     fi
     show_certs
+}
+
+# check_stdin -> certificates from stdin; main may have read it already into
+# STDIN_B64. Stdin can be consumed only once per run.
+check_stdin() {
+    if [ "${STDIN_USED:-0}" = 1 ]; then
+        err "stdin can only be read once"
+        return $EX_ERROR
+    fi
+    STDIN_USED=1
+    if [ -z "${STDIN_B64+set}" ]; then
+        if ! stdin_open; then err "stdin is closed"; return $EX_ERROR; fi
+        STDIN_B64=$("$OPENSSL" base64)
+    fi
+    load_certs "(stdin)" "$STDIN_B64" || return $EX_ERROR
+    show_input "(stdin)"
+}
+
+check_file() {
+    local f=$1 b64
+    if [ ! -r "$f" ]; then err "$f: cannot read file"; return $EX_ERROR; fi
+    b64=$("$OPENSSL" base64 -in "$f") || { err "$f: cannot read file"; return $EX_ERROR; }
+    load_certs "$f" "$b64" || return $EX_ERROR
+    show_input "$f"
 }
 
 # ---------------------------------------------------------------- servers
@@ -588,8 +636,16 @@ main() {
     if ! [[ $WARN_DAYS =~ $re_num ]]; then err "--warn-days needs a whole number of days"; return $EX_ERROR; fi
     if ! [[ $TIMEOUT =~ $re_num ]] || [ "$TIMEOUT" -lt 1 ]; then err "--timeout needs a whole number of seconds"; return $EX_ERROR; fi
     if [ -n "$CAFILE" ] && [ ! -r "$CAFILE" ]; then err "$CAFILE: cannot read CA file"; return $EX_ERROR; fi
-    if [ ${#targets[@]} -eq 0 ]; then usage >&2; return $EX_ERROR; fi
     if ! command -v "$OPENSSL" >/dev/null 2>&1; then err "openssl not found (set OPENSSL=/path/to/openssl)"; return $EX_ERROR; fi
+
+    # No targets: read certificate data from stdin if any was piped in.
+    unset STDIN_B64
+    STDIN_USED=0
+    if [ ${#targets[@]} -eq 0 ]; then
+        if [ ! -t 0 ] && stdin_open; then STDIN_B64=$("$OPENSSL" base64); fi
+        if [ -z "${STDIN_B64:-}" ]; then usage >&2; return $EX_ERROR; fi
+        targets=(-)
+    fi
 
     setup_colors
     NOW=$(date +%s)
@@ -600,6 +656,8 @@ main() {
         [ "$i" -gt 0 ] && [ "$MODE" = summary ] && echo
         if ! parse_target "$target"; then
             rc=$EX_ERROR
+        elif [ "$T_KIND" = stdin ]; then
+            check_stdin; rc=$?
         elif [ "$T_KIND" = file ]; then
             check_file "$T_FILE"; rc=$?
         else
