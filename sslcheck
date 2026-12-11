@@ -1,0 +1,616 @@
+#!/usr/bin/env bash
+#
+# sslcheck - show TLS/SSL certificate details for servers and certificate files.
+#
+# Requirements: bash >= 3.2 and openssl (OpenSSL 1.1.1+ or LibreSSL), plus the
+# POSIX basics date and sleep. Set OPENSSL=/path/to/openssl to pick a binary.
+#
+# Exit status (the worst result across all targets):
+#   0  every certificate looks fine
+#   1  a certificate problem was found: expired, not yet valid, expiring
+#      within --warn-days, or the server's chain failed verification
+#   2  a check could not run: bad usage, unreadable file, connection failure
+
+SSLCHECK_VERSION="0.1.0"
+
+EX_OK=0
+EX_PROBLEM=1
+EX_ERROR=2
+
+# Name format for subjects/issuers: most specific first (CN=..., O=..., C=...),
+# readable separators, UTF-8 kept as-is.
+NAMEOPT="utf8,sep_comma_plus_space,dn_rev,sname,esc_2253,esc_ctrl"
+
+usage() {
+    cat <<'EOF'
+Usage: sslcheck [options] TARGET...
+
+Show certificate details for each TARGET, which may be:
+  https://host[:port][/path]   a URL (smtp://, imaps://, ldaps://, ... also work)
+  host[:port]                  a server; port defaults to 443
+  [ipv6]:port                  an IPv6 server
+  path/to/cert                 a certificate file: PEM (one or many), DER or PKCS#7
+
+Options:
+  -c, --chain             show every certificate in the chain or file, not just the first
+  -s, --servername NAME   SNI name to send and verify against (default: the target host)
+  -C, --connect ADDR      connect to ADDR (IP or host) instead of resolving the target,
+                          e.g. to test one backend behind a load balancer
+  -S, --starttls PROTO    upgrade a plaintext connection first: smtp, imap, pop3, ftp,
+                          xmpp, ldap, postgres, mysql, ... (see openssl s_client -help)
+  -A, --cafile FILE       trust the CA certificates in FILE when verifying (e.g. a private CA)
+  -w, --warn-days N       report certificates expiring within N days (default 30)
+  -t, --timeout SECS      give up on a server after SECS seconds (default 10)
+  -p, --pem               print the certificates as PEM instead of a summary
+  -r, --raw               print openssl's full text dump of each certificate
+      --no-color          disable colors (also honors NO_COLOR)
+  -h, --help              show this help
+  -V, --version           show the version
+
+Exit status: 0 all good, 1 certificate problem found, 2 a check could not run.
+EOF
+}
+
+# ------------------------------------------------------------------ output
+
+C_RED="" C_YELLOW="" C_GREEN="" C_BOLD="" C_DIM="" C_RESET=""
+
+setup_colors() {
+    if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${USE_COLOR:-1}" = 1 ]; then
+        C_RED=$'\033[31m' C_YELLOW=$'\033[33m' C_GREEN=$'\033[32m'
+        C_BOLD=$'\033[1m' C_DIM=$'\033[2m' C_RESET=$'\033[0m'
+    fi
+}
+
+err() { printf 'sslcheck: %s\n' "$*" >&2; }
+
+# field LABEL VALUE
+field() { printf '  %-14s%s\n' "$1:" "$2"; }
+
+# --------------------------------------------------------- target parsing
+
+# is_ip ADDR -> true for IPv4 or IPv6 literals
+is_ip() {
+    local re4='^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
+    [[ $1 =~ $re4 ]] && return 0
+    case $1 in *:*) return 0 ;; esac
+    return 1
+}
+
+# scheme_defaults SCHEME -> sets T_PORT and T_STARTTLS, fails if unknown
+scheme_defaults() {
+    local rc=0 restore
+    restore=$(shopt -p nocasematch)
+    shopt -s nocasematch
+    case $1 in
+        https | wss)        T_PORT=443 ;;
+        smtps)              T_PORT=465 ;;
+        smtp)               T_PORT=25 T_STARTTLS=smtp ;;
+        submission)         T_PORT=587 T_STARTTLS=smtp ;;
+        imaps)              T_PORT=993 ;;
+        imap)               T_PORT=143 T_STARTTLS=imap ;;
+        pop3s)              T_PORT=995 ;;
+        pop3)               T_PORT=110 T_STARTTLS=pop3 ;;
+        ldaps)              T_PORT=636 ;;
+        ldap)               T_PORT=389 T_STARTTLS=ldap ;;
+        ftps)               T_PORT=990 ;;
+        ftp)                T_PORT=21 T_STARTTLS=ftp ;;
+        postgres | postgresql) T_PORT=5432 T_STARTTLS=postgres ;;
+        mysql)              T_PORT=3306 T_STARTTLS=mysql ;;
+        http)               err "http:// is not TLS; use https:// or host:port"; rc=1 ;;
+        *)                  err "unknown URL scheme '$1'; use host:port instead"; rc=1 ;;
+    esac
+    $restore
+    return $rc
+}
+
+# parse_target TARGET
+# Sets T_KIND (file|net), T_FILE, T_HOST, T_PORT, T_STARTTLS. Fails with a
+# message on stderr if TARGET is not usable.
+parse_target() {
+    local t=$1 authority port re_port='^[0-9]+$'
+    T_KIND="" T_FILE="" T_HOST="" T_PORT="" T_STARTTLS=""
+
+    if [ -z "$t" ]; then err "empty target"; return 1; fi
+
+    if [ -f "$t" ]; then
+        T_KIND=file T_FILE=$t
+        return 0
+    fi
+
+    case $t in
+        *://*)
+            scheme_defaults "${t%%://*}" || return 1
+            authority=${t#*://}
+            ;;
+        /* | ./* | ../* | "~"* | *.pem | *.crt | *.cer | *.der | *.p7b | *.p7c)
+            err "$t: no such file"
+            return 1
+            ;;
+        *)
+            T_PORT=443
+            authority=$t
+            ;;
+    esac
+
+    authority=${authority%%[/?#]*}   # drop path, query, fragment
+    authority=${authority##*@}       # drop user:password@
+
+    case $authority in
+        \[*\]*)                      # [IPv6] or [IPv6]:port
+            T_HOST=${authority#\[}
+            T_HOST=${T_HOST%%\]*}
+            port=${authority#*\]}
+            case $port in
+                "") ;;
+                :*) T_PORT=${port#:} ;;
+                *) err "$t: bad address"; return 1 ;;
+            esac
+            ;;
+        *:*:*)                       # bare IPv6, no port possible
+            T_HOST=$authority
+            ;;
+        *:*)
+            T_HOST=${authority%%:*}
+            T_PORT=${authority#*:}
+            ;;
+        *)
+            T_HOST=$authority
+            ;;
+    esac
+
+    if [ -z "$T_HOST" ]; then err "$t: no host name"; return 1; fi
+    if ! [[ $T_PORT =~ $re_port ]] || [ "$((10#$T_PORT))" -lt 1 ] || [ "$((10#$T_PORT))" -gt 65535 ]; then
+        err "$t: bad port '$T_PORT'"
+        return 1
+    fi
+    T_PORT=$((10#$T_PORT))
+    T_KIND=net
+}
+
+# ------------------------------------------------------------------- dates
+
+# parse_openssl_date "Mar  5 12:00:00 2027 GMT"
+# Sets D_EPOCH (seconds since 1970, UTC) and D_ISO ("2027-03-05 12:00:00 UTC").
+# Pure bash, because date(1) parsing flags differ between GNU and BSD.
+parse_openssl_date() {
+    local mon day time year rest m y era yoe doy doe days
+    local re_day='^[0-9]{1,2}$' re_year='^[0-9]{4}$' re_time='^([0-9]{2}):([0-9]{2}):([0-9]{2})$'
+    read -r mon day time year rest <<<"$1"
+    [[ $day =~ $re_day ]] && [[ $year =~ $re_year ]] && [[ $time =~ $re_time ]] || return 1
+    case $mon in
+        Jan) m=1 ;; Feb) m=2 ;; Mar) m=3 ;; Apr) m=4 ;; May) m=5 ;; Jun) m=6 ;;
+        Jul) m=7 ;; Aug) m=8 ;; Sep) m=9 ;; Oct) m=10 ;; Nov) m=11 ;; Dec) m=12 ;;
+        *) return 1 ;;
+    esac
+    day=$((10#$day)) year=$((10#$year))
+
+    # Days since the epoch for a proleptic Gregorian date (H. Hinnant's
+    # days_from_civil). Years before 1970 are not expected in certificates.
+    y=$((m <= 2 ? year - 1 : year))
+    era=$((y / 400))
+    yoe=$((y - era * 400))
+    doy=$(((153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + day - 1))
+    doe=$((yoe * 365 + yoe / 4 - yoe / 100 + doy))
+    days=$((era * 146097 + doe - 719468))
+
+    D_EPOCH=$((days * 86400 + 10#${BASH_REMATCH[1]} * 3600 + 10#${BASH_REMATCH[2]} * 60 + 10#${BASH_REMATCH[3]}))
+    D_ISO=$(printf '%04d-%02d-%02d %s UTC' "$year" "$m" "$day" "$time")
+}
+
+openssl_date_to_epoch() { parse_openssl_date "$1" || return 1; echo "$D_EPOCH"; }
+
+# ----------------------------------------------------- certificate parsing
+
+# split_pems: read text on stdin, put each PEM certificate block in CERTS[]
+split_pems() {
+    local line cur="" inside=0
+    CERTS=()
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line%$'\r'}
+        case $line in
+            "-----BEGIN CERTIFICATE-----")
+                inside=1 cur=$line ;;
+            "-----END CERTIFICATE-----")
+                if [ $inside = 1 ]; then
+                    CERTS[${#CERTS[@]}]="$cur"$'\n'"$line"
+                    inside=0
+                fi ;;
+            *)
+                if [ $inside = 1 ]; then cur="$cur"$'\n'"$line"; fi ;;
+        esac
+    done
+}
+
+# cert_info PEM
+# Sets CI_SUBJECT CI_ISSUER CI_SANS CI_NOT_BEFORE CI_NOT_AFTER CI_SERIAL
+# CI_SHA256 CI_KEY CI_SIG, plus CI_STATUS (EX_OK or EX_PROBLEM) and
+# CI_VALIDITY (a short note such as "364 days left" or "EXPIRED 3 days ago").
+cert_info() {
+    local pem=$1 out text line nb="" na="" in_san=0 keyalg="" keybits="" curve=""
+    CI_SUBJECT="" CI_ISSUER="" CI_SANS="" CI_SERIAL="" CI_SHA256="" CI_KEY="" CI_SIG=""
+
+    out=$("$OPENSSL" x509 -noout -nameopt "$NAMEOPT" -subject -issuer \
+        -startdate -enddate -serial -fingerprint -sha256 <<<"$pem" 2>/dev/null) || return 1
+    while IFS= read -r line; do
+        case $line in
+            subject=*)      CI_SUBJECT=${line#subject=} ;;
+            issuer=*)       CI_ISSUER=${line#issuer=} ;;
+            notBefore=*)    nb=${line#notBefore=} ;;
+            notAfter=*)     na=${line#notAfter=} ;;
+            serial=*)       CI_SERIAL=${line#serial=} ;;
+            *Fingerprint=*) CI_SHA256=${line#*Fingerprint=} ;;
+        esac
+    done <<<"$out"
+    CI_SUBJECT=${CI_SUBJECT# } CI_ISSUER=${CI_ISSUER# }   # LibreSSL adds a space
+
+    text=$("$OPENSSL" x509 -noout -text <<<"$pem" 2>/dev/null) || return 1
+    while IFS= read -r line; do
+        line=${line#"${line%%[![:space:]]*}"}             # trim leading space
+        if [ $in_san = 1 ]; then CI_SANS=$line in_san=0; continue; fi
+        case $line in
+            "Signature Algorithm: "*) [ -z "$CI_SIG" ] && CI_SIG=${line#*: } ;;
+            "Public Key Algorithm: "*) keyalg=${line#*: } ;;
+            # "(2048 bit)", or on OpenSSL 4 "(256 bit field, 128 bit security level)"
+            *"Public-Key: ("*)        keybits=${line#*(} keybits=${keybits%)*} keybits=${keybits%%,*} keybits=${keybits% field} ;;
+            "ASN1 OID: "*)            curve=${line#*: } ;;
+            "X509v3 Subject Alternative Name:"*) in_san=1 ;;
+        esac
+    done <<<"$text"
+
+    case $keyalg in
+        rsaEncryption)  CI_KEY="RSA" ;;
+        rsassaPss)      CI_KEY="RSA-PSS" ;;
+        id-ecPublicKey) CI_KEY="EC" ;;
+        *)              CI_KEY=$keyalg ;;
+    esac
+    [ -n "$keybits" ] && CI_KEY="$CI_KEY $keybits"
+    [ -n "$curve" ] && CI_KEY="$CI_KEY ($curve)"
+
+    parse_openssl_date "$nb" || return 1
+    CI_NOT_BEFORE=$D_ISO
+    local nb_epoch=$D_EPOCH
+    parse_openssl_date "$na" || return 1
+    CI_NOT_AFTER=$D_ISO
+    local na_epoch=$D_EPOCH days
+
+    if [ "$NOW" -lt "$nb_epoch" ]; then
+        CI_STATUS=$EX_PROBLEM CI_VALIDITY="NOT YET VALID"
+    elif [ "$NOW" -ge "$na_epoch" ]; then
+        days=$(((NOW - na_epoch) / 86400))
+        CI_STATUS=$EX_PROBLEM CI_VALIDITY="EXPIRED $days days ago"
+    else
+        days=$(((na_epoch - NOW) / 86400))
+        if [ "$days" -lt "$WARN_DAYS" ]; then
+            CI_STATUS=$EX_PROBLEM CI_VALIDITY="$days days left, expires soon"
+        else
+            CI_STATUS=$EX_OK CI_VALIDITY="$days days left"
+        fi
+    fi
+}
+
+# print_cert INDEX TOTAL -> prints the CI_* fields gathered by cert_info
+print_cert() {
+    local color=$C_GREEN
+    [ "$CI_STATUS" != "$EX_OK" ] && color=$C_RED
+    case $CI_VALIDITY in *soon) color=$C_YELLOW ;; esac
+
+    printf '\n%sCertificate %s of %s%s\n' "$C_BOLD" "$1" "$2" "$C_RESET"
+    field "Subject" "$CI_SUBJECT"
+    field "Issuer" "$CI_ISSUER"
+    [ -n "$CI_SANS" ] && field "SANs" "$CI_SANS"
+    field "Not before" "$CI_NOT_BEFORE"
+    field "Not after" "$CI_NOT_AFTER ${color}($CI_VALIDITY)${C_RESET}"
+    field "Key" "$CI_KEY"
+    field "Signature" "$CI_SIG"
+    field "Serial" "$CI_SERIAL"
+    field "SHA-256" "$CI_SHA256"
+}
+
+# show_certs -> prints the certificates in CERTS[] per the output mode and
+# returns the worst status among them
+show_certs() {
+    local total=${#CERTS[@]} shown i status=$EX_OK
+    shown=$total
+    [ "$SHOW_CHAIN" = 1 ] || shown=1
+
+    for ((i = 0; i < total; i++)); do
+        if [ "$i" -ge "$shown" ]; then
+            # Not displayed, but still checked so a bad intermediate is not missed.
+            if cert_info "${CERTS[i]}" && [ "$CI_STATUS" != "$EX_OK" ]; then
+                printf '  %s! certificate %s (%s): %s%s\n' "$C_RED" "$((i + 1))" \
+                    "$CI_SUBJECT" "$CI_VALIDITY" "$C_RESET"
+                status=$EX_PROBLEM
+            fi
+            continue
+        fi
+        case $MODE in
+            pem) printf '%s\n' "${CERTS[i]}" ;;
+            raw) "$OPENSSL" x509 -noout -text -nameopt "$NAMEOPT" <<<"${CERTS[i]}" ;;
+            *)
+                if ! cert_info "${CERTS[i]}"; then
+                    err "could not parse certificate $((i + 1))"
+                    status=$EX_ERROR
+                    continue
+                fi
+                print_cert "$((i + 1))" "$total"
+                [ "$CI_STATUS" -gt "$status" ] && status=$CI_STATUS
+                ;;
+        esac
+    done
+
+    if [ "$MODE" = summary ] && [ "$shown" -lt "$total" ]; then
+        local more=$((total - shown)) s=""
+        [ "$more" -gt 1 ] && s="s"
+        printf '  %s(%s more certificate%s; use --chain to show)%s\n' "$C_DIM" "$more" "$s" "$C_RESET"
+    fi
+    return "$status"
+}
+
+# ------------------------------------------------------------------ files
+
+# load_file FILE -> fills CERTS[] from PEM, DER or PKCS#7 (PEM or DER)
+load_file() {
+    local f=$1 out
+    if [ ! -r "$f" ]; then err "$f: cannot read file"; return 1; fi
+
+    split_pems <"$f"
+    [ ${#CERTS[@]} -gt 0 ] && return 0
+
+    if out=$("$OPENSSL" x509 -inform DER -in "$f" 2>/dev/null) ||
+        out=$("$OPENSSL" pkcs7 -print_certs -in "$f" 2>/dev/null) ||
+        out=$("$OPENSSL" pkcs7 -print_certs -inform DER -in "$f" 2>/dev/null); then
+        split_pems <<<"$out"
+        [ ${#CERTS[@]} -gt 0 ] && return 0
+    fi
+    err "$f: no certificate found (expected PEM, DER or PKCS#7)"
+    return 1
+}
+
+check_file() {
+    load_file "$1" || return $EX_ERROR
+    if [ "$MODE" = summary ]; then
+        local s=""
+        [ ${#CERTS[@]} -gt 1 ] && s="s"
+        printf '%s== %s ==%s\n' "$C_BOLD" "$1" "$C_RESET"
+        field "Contains" "${#CERTS[@]} certificate$s"
+    fi
+    show_certs
+}
+
+# ---------------------------------------------------------------- servers
+
+# host_matches_sans NAME SANS
+# True if NAME is covered by SANS, as printed by openssl
+# ("DNS:a.com, DNS:*.b.com, IP Address:10.0.0.1"). Follows RFC 6125: case is
+# ignored, a wildcard stands for exactly one whole left-most label, and IP
+# addresses only match IP entries. Used when openssl cannot check hostnames
+# itself (LibreSSL, as shipped with macOS).
+host_matches_sans() {
+    local name=${1%.} sans=$2 entry pattern suffix prefix rc=1 restore
+    restore=$(shopt -p nocasematch)
+    shopt -s nocasematch
+    while [ -n "$sans" ]; do
+        entry=${sans%%,*}
+        if [ "$entry" = "$sans" ]; then sans=""; else sans=${sans#*,}; fi
+        entry=${entry# }
+        case $entry in
+            "IP Address:"*)
+                is_ip "$name" && [[ $name == "${entry#IP Address:}" ]] && { rc=0; break; } ;;
+            DNS:*)
+                is_ip "$name" && continue
+                pattern=${entry#DNS:}
+                pattern=${pattern%.}
+                if [[ $name == "$pattern" ]]; then rc=0; break; fi
+                case $pattern in
+                    "*."*)
+                        suffix=${pattern#\*}            # ".example.com"
+                        [ ${#name} -gt ${#suffix} ] || continue
+                        prefix=${name:0:${#name}-${#suffix}}
+                        if [[ ${name:${#prefix}} == "$suffix" ]]; then
+                            case $prefix in *.*) ;; *) rc=0; break ;; esac
+                        fi ;;
+                esac ;;
+        esac
+    done
+    $restore
+    return $rc
+}
+
+# openssl_checks_hostnames -> true if s_client has -verify_hostname
+# (OpenSSL 1.1.0+; not LibreSSL 3.x). Cached after the first call.
+openssl_checks_hostnames() {
+    if [ -z "${HOSTNAME_CHECK:-}" ]; then
+        case $("$OPENSSL" s_client -help 2>&1) in
+            *-verify_hostname*) HOSTNAME_CHECK=openssl ;;
+            *)                  HOSTNAME_CHECK=builtin ;;
+        esac
+    fi
+    [ "$HOSTNAME_CHECK" = openssl ]
+}
+
+# run_with_timeout SECS CMD... -> runs CMD, killing it after SECS seconds.
+# Done in bash because timeout(1) is missing on stock macOS. A killed command
+# returns >= 128.
+run_with_timeout() {
+    local secs=$1 pid watchdog rc
+    shift
+    "$@" &
+    pid=$!
+    (
+        trap 'kill "$sleeper" 2>/dev/null; exit 0' TERM
+        sleep "$secs" &
+        sleeper=$!
+        wait "$sleeper"
+        kill "$pid" 2>/dev/null
+    ) >/dev/null 2>&1 &
+    watchdog=$!
+    wait "$pid"
+    rc=$?
+    kill "$watchdog" 2>/dev/null
+    wait "$watchdog" 2>/dev/null
+    return $rc
+}
+
+check_server() {
+    local host=$T_HOST port=$T_PORT name addr out rc line
+    local proto="" cipher="" vcode="" vtext="" starttls=${STARTTLS:-$T_STARTTLS}
+    local -a args
+
+    name=${SERVERNAME:-$host}
+    addr=${CONNECT_ADDR:-$host}
+    case $addr in *:*) addr="[$addr]" ;; esac   # IPv6 literal
+
+    args=(s_client -connect "$addr:$port" -showcerts)
+    is_ip "$name" || args+=(-servername "$name")   # SNI must not be an IP
+    if openssl_checks_hostnames; then
+        if is_ip "$name"; then args+=(-verify_ip "$name"); else args+=(-verify_hostname "$name"); fi
+    fi
+    [ -n "$starttls" ] && args+=(-starttls "$starttls")
+    [ -n "$CAFILE" ] && args+=(-CAfile "$CAFILE")
+
+    out=$(run_with_timeout "$TIMEOUT" "$OPENSSL" "${args[@]}" </dev/null 2>&1)
+    rc=$?
+
+    split_pems <<<"$out"
+    while IFS= read -r line; do
+        case $line in
+            "New, "*", Cipher is "*)
+                # LibreSSL says "TLSv1/SSLv3" here; the Protocol line wins.
+                [ -z "$proto" ] && { proto=${line#New, } proto=${proto%%,*}; }
+                cipher=${line##*Cipher is } ;;
+            *Protocol*:\ TLS* | *Protocol*:\ SSL* | *Protocol*:\ DTLS*)
+                proto=${line##*: } ;;
+            *"Verify return code: "*)
+                vcode=${line#*Verify return code: } vtext=${vcode#* }
+                vcode=${vcode%% *} vtext=${vtext#(} vtext=${vtext%)} ;;
+        esac
+    done <<<"$out"
+
+    # Without -verify_hostname, openssl only checked the chain: check the
+    # name against the leaf's SANs here, reporting it the way openssl would.
+    if [ "$vcode" = 0 ] && [ ${#CERTS[@]} -gt 0 ] && ! openssl_checks_hostnames &&
+        cert_info "${CERTS[0]}" && ! host_matches_sans "$name" "$CI_SANS"; then
+        vcode=62 vtext="hostname mismatch"
+    fi
+
+    if [ "$MODE" = summary ]; then
+        local via=""
+        [ -n "$CONNECT_ADDR" ] && via=" via $CONNECT_ADDR"
+        printf '%s== %s:%s%s ==%s\n' "$C_BOLD" "$host" "$port" "$via" "$C_RESET"
+    fi
+
+    if [ ${#CERTS[@]} -eq 0 ]; then
+        if [ "$rc" -ge 128 ]; then
+            err "$host:$port: timed out after ${TIMEOUT}s"
+        else
+            err "$host:$port: connection failed"
+            # Pass on openssl's own explanation, minus the noise; if nothing
+            # looks like an explanation, its first line is the best clue.
+            local shown=0
+            while IFS= read -r line; do
+                case $line in
+                    *errno* | *error:* | *failed* | *refused* | *"unknown option"* | \
+                        *"Name or service"* | *"nodename nor"*)
+                        printf '    %s\n' "$line" >&2
+                        shown=1 ;;
+                esac
+            done <<<"$out"
+            if [ $shown = 0 ] && [ -n "$out" ]; then printf '    %s\n' "${out%%$'\n'*}" >&2; fi
+        fi
+        return $EX_ERROR
+    fi
+
+    local status=$EX_OK
+    if [ "$MODE" = summary ]; then
+        [ -n "$proto" ] && field "Protocol" "$proto, $cipher"
+        [ -n "$starttls" ] && field "STARTTLS" "$starttls"
+        [ "$name" != "$host" ] && field "SNI" "$name"
+        if [ "$vcode" = 0 ]; then
+            field "Verification" "${C_GREEN}OK${C_RESET}"
+        else
+            field "Verification" "${C_RED}FAILED${C_RESET} (code ${vcode:-?}: ${vtext:-no result})"
+            status=$EX_PROBLEM
+        fi
+        local s=""
+        [ ${#CERTS[@]} -gt 1 ] && s="s"
+        field "Chain" "${#CERTS[@]} certificate$s sent by the server"
+    elif [ "$vcode" != 0 ]; then
+        status=$EX_PROBLEM
+    fi
+
+    show_certs
+    rc=$?
+    [ "$rc" -gt "$status" ] && status=$rc
+    return "$status"
+}
+
+# ------------------------------------------------------------------- main
+
+# need_value OPTION VALUE -> fails unless VALUE is present
+need_value() {
+    if [ -z "${2+set}" ] || [ -z "$2" ]; then err "option $1 needs a value"; return 1; fi
+}
+
+main() {
+    set -u
+    WARN_DAYS=30 TIMEOUT=10 SHOW_CHAIN=0 MODE=summary USE_COLOR=1
+    SERVERNAME="" CONNECT_ADDR="" STARTTLS="" CAFILE=""
+    OPENSSL=${OPENSSL:-openssl}
+
+    local -a targets=()
+    local opt val re_num='^[0-9]+$'
+    while [ $# -gt 0 ]; do
+        opt=$1 val=""
+        case $opt in
+            --*=*) val=${opt#*=} opt=${opt%%=*}; set -- "$opt" "$val" "${@:2}" ;;
+        esac
+        case $opt in
+            -h | --help)       usage; return $EX_OK ;;
+            -V | --version)    echo "sslcheck $SSLCHECK_VERSION"; return $EX_OK ;;
+            -c | --chain)      SHOW_CHAIN=1 ;;
+            -p | --pem)        MODE=pem ;;
+            -r | --raw)        MODE=raw ;;
+            --no-color)        USE_COLOR=0 ;;
+            -s | --servername) need_value "$@" || return $EX_ERROR; SERVERNAME=$2; shift ;;
+            -C | --connect)    need_value "$@" || return $EX_ERROR; CONNECT_ADDR=$2; shift ;;
+            -S | --starttls)   need_value "$@" || return $EX_ERROR; STARTTLS=$2; shift ;;
+            -A | --cafile)     need_value "$@" || return $EX_ERROR; CAFILE=$2; shift ;;
+            -w | --warn-days)  need_value "$@" || return $EX_ERROR; WARN_DAYS=$2; shift ;;
+            -t | --timeout)    need_value "$@" || return $EX_ERROR; TIMEOUT=$2; shift ;;
+            --)                shift; while [ $# -gt 0 ]; do targets+=("$1"); shift; done; break ;;
+            -?*)               err "unknown option '$opt' (see --help)"; return $EX_ERROR ;;
+            *)                 targets+=("$opt") ;;
+        esac
+        shift
+    done
+
+    if ! [[ $WARN_DAYS =~ $re_num ]]; then err "--warn-days needs a whole number of days"; return $EX_ERROR; fi
+    if ! [[ $TIMEOUT =~ $re_num ]] || [ "$TIMEOUT" -lt 1 ]; then err "--timeout needs a whole number of seconds"; return $EX_ERROR; fi
+    if [ -n "$CAFILE" ] && [ ! -r "$CAFILE" ]; then err "$CAFILE: cannot read CA file"; return $EX_ERROR; fi
+    if [ ${#targets[@]} -eq 0 ]; then usage >&2; return $EX_ERROR; fi
+    if ! command -v "$OPENSSL" >/dev/null 2>&1; then err "openssl not found (set OPENSSL=/path/to/openssl)"; return $EX_ERROR; fi
+
+    setup_colors
+    NOW=$(date +%s)
+
+    local target worst=$EX_OK rc i
+    for ((i = 0; i < ${#targets[@]}; i++)); do
+        target=${targets[i]}
+        [ "$i" -gt 0 ] && [ "$MODE" = summary ] && echo
+        if ! parse_target "$target"; then
+            rc=$EX_ERROR
+        elif [ "$T_KIND" = file ]; then
+            check_file "$T_FILE"; rc=$?
+        else
+            check_server; rc=$?
+        fi
+        [ "$rc" -gt "$worst" ] && worst=$rc
+    done
+    return $worst
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+    exit $?
+fi
