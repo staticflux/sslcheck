@@ -473,6 +473,18 @@ kill -CONT "$SERVER_PID"
 
 # ============================================================ CLI
 
+# curl -sSL .../sslcheck | bash -s -- host  must work: bash leaves
+# BASH_SOURCE unset when the script comes from stdin or -c.
+t "run: piped into bash -s (curl | bash)"
+run "$BASH" -s -- "$F/leaf.pem" <"$SSLCHECK"
+assert_rc 0
+assert_contains "CN=localhost"
+
+t "run: script text passed to bash -c"
+run "$BASH" -c "$(<"$SSLCHECK")" sslcheck "$F/leaf.pem"
+assert_rc 0
+assert_contains "CN=localhost"
+
 t "cli: --help"
 sslcheck --help
 assert_rc 0

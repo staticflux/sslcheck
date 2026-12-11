@@ -11,7 +11,7 @@
 #      within --warn-days, or the server's chain failed verification
 #   2  a check could not run: bad usage, unreadable file, connection failure
 
-SSLCHECK_VERSION="0.1.0"
+SSLCHECK_VERSION="0.1.1"
 
 EX_OK=0
 EX_PROBLEM=1
@@ -668,7 +668,11 @@ main() {
     return $worst
 }
 
-if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+# Run unless sourced (as the tests do). "return" only works in a sourced
+# file, so the subshell test is true exactly then. Comparing BASH_SOURCE with
+# $0 instead breaks "curl ... | bash -s": BASH_SOURCE is unset for scripts
+# read from stdin or given to bash -c.
+if ! (return 0 2>/dev/null); then
     main "$@"
     exit $?
 fi
